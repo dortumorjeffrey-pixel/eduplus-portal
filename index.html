@@ -6195,6 +6195,16 @@
       const email = (lectUser && lectUser.email) || course.lecturerEmail || 'Not provided';
       const avatar = (lectUser && lectUser.avatar) || course.lecturerAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=L';
 
+      // Propagate the freshest lecturer avatar onto the course record so every
+      // student view (course cards, profile modal) shows the updated picture
+      // even after the lecturer edits/changed it in the edit section.
+      if (lectUser && lectUser.avatar && course.lecturerAvatar !== lectUser.avatar) {
+        course.lecturerAvatar = lectUser.avatar;
+        try {
+          setDoc(doc(fdb, colName('courses'), course.code), { lecturerAvatar: lectUser.avatar }, { merge: true }).catch(() => {});
+        } catch (e) {}
+      }
+
       const taughtCourses = dbCourses.filter(c => {
         if (lecturerKey) return (c.lecturerEmail || '').toString().trim().toLowerCase() === lecturerKey;
         return (c.lecturerName || '') === (course.lecturerName || '');
@@ -7077,6 +7087,20 @@
       const visibleStart = user.slice(0, 2);
       const visibleEnd = user.slice(-1);
       return `${visibleStart}***${visibleEnd}@${domain}`;
+    }
+
+    // Returns the freshest avatar URL for a student by looking up the current
+    // users cache first (so an edited/changed profile picture is reflected),
+    // falling back to the passed snapshot or a default placeholder.
+    function getStudentFreshAvatar(studentId, studentEmail, snapshotAvatar) {
+      const sid = String(studentId || '').trim().toUpperCase();
+      const sem = String(studentEmail || '').trim().toLowerCase();
+      const stu = dbUsers.find(u => u && String(u.role || '').toLowerCase() === 'student' &&
+        ((sid && u.studentId && String(u.studentId).toUpperCase() === sid) ||
+         (sem && u.email && String(u.email).toLowerCase() === sem))
+      );
+      if (stu && stu.avatar) return stu.avatar;
+      return snapshotAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=S';
     }
 
     /* FIND ACCOUNT SYSTEM (Search by full/part of registered name, then send a free reset email) */
@@ -9273,10 +9297,11 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       return s.replace(/\n{3,}/g, '\n\n').trim();
     }
 
-    async function runImageOcrExtraction(imageSource) {
+    async function runImageOcrExtraction(imageSource, signal) {
       if (!window.Tesseract || typeof window.Tesseract.recognize !== 'function') return '';
+      if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
       try {
-        const res = await window.Tesseract.recognize(imageSource, 'eng');
+        const res = await withTimeout(window.Tesseract.recognize(imageSource, 'eng'), FILE_SCAN_STEP_TIMEOUT_MS, 'OCR');
         return (res && res.data && res.data.text) ? res.data.text.trim() : '';
       } catch (err) {
         console.warn('OCR extraction notice:', err);
@@ -9284,23 +9309,28 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       }
     }
 
-    async function extractTextFromPdfBytes(bytes) {
+    async function extractTextFromPdfBytes(bytes, signal) {
       if (!window.pdfjsLib || !bytes || bytes.length === 0) return '';
       try {
         if (window.pdfjsLib.GlobalWorkerOptions && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
           window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
         }
+        const checkAborted = () => { if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError'); };
         let pdfDoc;
         try {
-          pdfDoc = await window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise;
+          checkAborted();
+          pdfDoc = await withTimeout(window.pdfjsLib.getDocument({ data: bytes.slice(0) }).promise, FILE_SCAN_STEP_TIMEOUT_MS, 'PDF load');
         } catch (workerErr) {
-          pdfDoc = await window.pdfjsLib.getDocument({ data: bytes.slice(0), disableWorker: true }).promise;
+          checkAborted();
+          pdfDoc = await withTimeout(window.pdfjsLib.getDocument({ data: bytes.slice(0), disableWorker: true }).promise, FILE_SCAN_STEP_TIMEOUT_MS, 'PDF load (no worker)');
         }
 
         const pageTexts = [];
-        for (let p = 1; p <= pdfDoc.numPages; p++) {
-          const page = await pdfDoc.getPage(p);
-          const content = await page.getTextContent();
+        const maxPages = pdfDoc.numPages;
+        for (let p = 1; p <= maxPages; p++) {
+          checkAborted();
+          const page = await withTimeout(pdfDoc.getPage(p), FILE_SCAN_STEP_TIMEOUT_MS, `PDF page ${p}`);
+          const content = await withTimeout(page.getTextContent(), FILE_SCAN_STEP_TIMEOUT_MS, `PDF page ${p} text`);
           const lineBuckets = new Map();
           (content.items || []).forEach(item => {
             const str = String(item.str || '');
@@ -9331,18 +9361,19 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
 
         const joined = pageTexts.join('\n\n').trim();
         // If PDF appears to be scanned/image-only (very little selectable text), run OCR on rendered pages
-        if (joined.replace(/\s+/g, '').length < (pdfDoc.numPages * 20) && window.Tesseract) {
+        if (joined.replace(/\s+/g, '').length < (maxPages * 20) && window.Tesseract) {
           const ocrPages = [];
-          const maxOcrPages = Math.min(pdfDoc.numPages, 8);
+          const maxOcrPages = Math.min(maxPages, 4); // reduced from 8 for speed
           for (let p = 1; p <= maxOcrPages; p++) {
-            const page = await pdfDoc.getPage(p);
-            const viewport = page.getViewport({ scale: 2.0 });
+            checkAborted();
+            const page = await withTimeout(pdfDoc.getPage(p), FILE_SCAN_STEP_TIMEOUT_MS, `PDF OCR page ${p}`);
+            const viewport = page.getViewport({ scale: 1.5 }); // reduced scale for faster OCR
             const canvas = document.createElement('canvas');
             canvas.width = Math.ceil(viewport.width);
             canvas.height = Math.ceil(viewport.height);
             const ctx = canvas.getContext('2d');
-            await page.render({ canvasContext: ctx, viewport }).promise;
-            const ocrText = await runImageOcrExtraction(canvas);
+            await withTimeout(page.render({ canvasContext: ctx, viewport }).promise, FILE_SCAN_STEP_TIMEOUT_MS, `PDF render page ${p}`);
+            const ocrText = await runImageOcrExtraction(canvas, signal);
             if (ocrText) ocrPages.push(ocrText);
           }
           if (ocrPages.length > 0) return ocrPages.join('\n\n').trim();
@@ -9354,23 +9385,28 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       }
     }
 
-    async function extractTextFromDocxOrZip(bytes, ext) {
+    async function extractTextFromDocxOrZip(bytes, ext, signal) {
       const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+      const checkAborted = () => { if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError'); };
       if (ext === 'docx' && window.mammoth) {
         try {
-          const htmlRes = await window.mammoth.convertToHtml({ arrayBuffer: ab });
+          checkAborted();
+          const htmlRes = await withTimeout(window.mammoth.convertToHtml({ arrayBuffer: ab }), FILE_SCAN_STEP_TIMEOUT_MS, 'Mammoth HTML');
           const cleanFromHtml = htmlStringToCleanText(htmlRes && htmlRes.value ? htmlRes.value : '');
           if (cleanFromHtml) return cleanFromHtml;
         } catch (e) {}
         try {
-          const rawRes = await window.mammoth.extractRawText({ arrayBuffer: ab });
+          checkAborted();
+          const rawRes = await withTimeout(window.mammoth.extractRawText({ arrayBuffer: ab }), FILE_SCAN_STEP_TIMEOUT_MS, 'Mammoth Raw');
           if (rawRes && rawRes.value && rawRes.value.trim()) return rawRes.value.trim();
         } catch (e) {}
       }
       if (window.JSZip) {
         try {
-          const zip = await window.JSZip.loadAsync(ab);
+          checkAborted();
+          const zip = await withTimeout(window.JSZip.loadAsync(ab), FILE_SCAN_STEP_TIMEOUT_MS, 'JSZip load');
           if (zip.file('word/document.xml')) {
+            checkAborted();
             const xml = await zip.file('word/document.xml').async('string');
             const withBreaks = xml
               .replace(/<w:p\b[^>]*>/gi, '\n')
@@ -9381,6 +9417,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
             return txt.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
           }
           if (zip.file('content.xml')) {
+            checkAborted();
             const xml = await zip.file('content.xml').async('string');
             const withBreaks = xml
               .replace(/<text:(?:p|h|list-item)\b[^>]*>/gi, '\n')
@@ -9394,6 +9431,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
           if (slideFiles.length > 0) {
             const chunks = [];
             for (const sf of slideFiles) {
+              checkAborted();
               const xml = await zip.file(sf).async('string');
               const withBreaks = xml.replace(/<a:p\b[^>]*>/gi, '\n').replace(/<a:br\b[^>]*\/?>/gi, '\n');
               const doc = new DOMParser().parseFromString(withBreaks, 'text/html');
@@ -9403,6 +9441,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
             if (chunks.length) return chunks.join('\n\n').trim();
           }
           if (zip.file('xl/sharedStrings.xml')) {
+            checkAborted();
             const xml = await zip.file('xl/sharedStrings.xml').async('string');
             const withBreaks = xml.replace(/<si\b[^>]*>/gi, '\n');
             const doc = new DOMParser().parseFromString(withBreaks, 'text/html');
@@ -9425,7 +9464,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       return printableLines.join('\n').trim();
     }
 
-    async function extractReadableTextFromAnyFile(fileOrAttachment) {
+    async function extractReadableTextFromAnyFile(fileOrAttachment, signal) {
       if (!fileOrAttachment) return '';
       const sig = getFileAttachmentSignature(fileOrAttachment);
       if (sig && _extractedFileTextCache.has(sig)) {
@@ -9434,6 +9473,9 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       if (sig && _pendingFileTextScans.has(sig)) {
         return await _pendingFileTextScans.get(sig);
       }
+
+      // Throw immediately if already aborted.
+      if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
 
       const workPromise = (async () => {
         const src = await readFileInputSource(fileOrAttachment);
@@ -9445,24 +9487,35 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
         const imageExts = new Set(['png','jpg','jpeg','webp','bmp','gif','tif','tiff','jfif','avif']);
         const zipOfficeExts = new Set(['docx','odt','ods','odp','pptx','xlsx']);
 
+        const checkAborted = () => {
+          if (signal && signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        };
+
         if (plainExts.has(ext) || mime.startsWith('text/plain') || mime === 'application/json' || mime === 'text/csv' || mime === 'text/markdown') {
+          checkAborted();
           result = decodeTextBufferSmart(bytes).trim();
         } else if (ext === 'pdf' || mime === 'application/pdf') {
-          result = await extractTextFromPdfBytes(bytes);
+          checkAborted();
+          result = await withTimeout(extractTextFromPdfBytes(bytes, signal), FILE_SCAN_STEP_TIMEOUT_MS, 'PDF extraction');
           if (!result) result = extractPrintableRunsFallback(bytes);
         } else if (zipOfficeExts.has(ext) || mime.includes('wordprocessingml') || mime.includes('opendocument') || mime.includes('presentationml') || mime.includes('spreadsheetml')) {
-          result = await extractTextFromDocxOrZip(bytes, ext || 'docx');
+          checkAborted();
+          result = await withTimeout(extractTextFromDocxOrZip(bytes, ext || 'docx', signal), FILE_SCAN_STEP_TIMEOUT_MS, 'DOCX extraction');
           if (!result) result = extractPrintableRunsFallback(bytes);
         } else if (imageExts.has(ext) || mime.startsWith('image/')) {
+          checkAborted();
           const ocrSrc = sourceBlob || dataUrl || new Blob([bytes], { type: mime || 'image/png' });
-          result = await runImageOcrExtraction(ocrSrc);
+          result = await withTimeout(runImageOcrExtraction(ocrSrc, signal), FILE_SCAN_STEP_TIMEOUT_MS, 'Image OCR');
         } else if (ext === 'html' || ext === 'htm' || ext === 'xhtml' || ext === 'xml' || ext === 'svg' || mime.includes('html') || mime.includes('xml')) {
+          checkAborted();
           result = htmlStringToCleanText(decodeTextBufferSmart(bytes));
         } else if (ext === 'rtf' || mime.includes('rtf')) {
+          checkAborted();
           result = rtfToCleanText(decodeTextBufferSmart(bytes));
         } else {
           // Unknown or legacy binary extension (.doc, etc.)
-          result = await extractTextFromDocxOrZip(bytes, ext);
+          checkAborted();
+          result = await withTimeout(extractTextFromDocxOrZip(bytes, ext, signal), FILE_SCAN_STEP_TIMEOUT_MS, 'Unknown binary extraction');
           if (!result) result = extractPrintableRunsFallback(bytes);
         }
 
@@ -9475,6 +9528,19 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
 
       if (sig) _pendingFileTextScans.set(sig, workPromise);
       return await workPromise;
+    }
+
+    // Runs a promise with a hard timeout; rejects with AbortError if the signal aborts.
+    async function withTimeout(promise, ms, label) {
+      let timeoutId = null;
+      const timeoutPromise = new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`)), ms);
+      });
+      try {
+        return await Promise.race([promise, timeoutPromise]);
+      } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+      }
     }
 
     function normalizeDocumentLinesForParsing(rawText) {
@@ -10241,8 +10307,19 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       suggestedMarks: {},
       scanning: false
     };
+    // Abort controller to allow cancelling an in-progress lecturer file scan.
+    let lecturerScanController = null;
+    // Maximum time (ms) allowed for any single file extraction step before giving up.
+    const FILE_SCAN_STEP_TIMEOUT_MS = 25000;
+    // Maximum total time (ms) for the whole lecturer file scan before auto-cancelling.
+    const FILE_SCAN_TOTAL_TIMEOUT_MS = 90000;
 
     function resetLecturerDraftFileState() {
+      // Cancel any in-progress scan when resetting.
+      if (lecturerScanController) {
+        try { lecturerScanController.abort(); } catch (e) {}
+        lecturerScanController = null;
+      }
       lecturerDraftFileState.signature = '';
       lecturerDraftFileState.fileName = '';
       lecturerDraftFileState.rawText = '';
@@ -10271,6 +10348,11 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
           <div class="flex items-center gap-2 text-cyan-900 font-semibold">
             <i class="fas fa-spinner fa-spin text-teal-600"></i>
             <span>Scanning <strong>${escapeHtml(lecturerDraftFileState.fileName || 'file')}</strong> for questions &amp; numbering...</span>
+          </div>
+          <div class="flex justify-end mt-2">
+            <button type="button" onclick="window.cancelLecturerFileScan()" class="px-2 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[10px] font-bold transition flex items-center gap-1">
+              <i class="fas fa-times"></i> <span>Cancel</span>
+            </button>
           </div>`;
         return;
       }
@@ -10339,6 +10421,11 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
         window.syncAIMarkingFromBuilder();
         return;
       }
+      // Abort any previous scan before starting a new one.
+      if (lecturerScanController) {
+        try { lecturerScanController.abort(); } catch (e) {}
+      }
+      lecturerScanController = new AbortController();
       const sig = getFileAttachmentSignature(file);
       lecturerDraftFileState.signature = sig;
       lecturerDraftFileState.fileName = file.name;
@@ -10348,8 +10435,20 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       lecturerDraftFileState.suggestedMarks = {};
       window.renderLecturerFileScanPreview();
 
+      // Auto-cancel the scan if it runs too long overall.
+      let totalTimeout = null;
       try {
-        const text = await extractReadableTextFromAnyFile(file);
+        totalTimeout = setTimeout(() => {
+          try { lecturerScanController.abort(); } catch (e) {}
+          showToast("File scan is taking longer than expected. You can cancel or re-attach the file.", "warning");
+        }, FILE_SCAN_TOTAL_TIMEOUT_MS);
+
+        const text = await extractReadableTextFromAnyFile(file, lecturerScanController.signal);
+        if (lecturerScanController.signal.aborted) {
+          lecturerDraftFileState.scanning = false;
+          window.renderLecturerFileScanPreview();
+          return;
+        }
         if (lecturerDraftFileState.signature !== sig) return;
         lecturerDraftFileState.rawText = text || '';
         const parsed = parseQuestionsFromDocumentText(text || '');
@@ -10357,9 +10456,16 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
         lecturerDraftFileState.generalInstructions = parsed.generalInstructions || '';
         lecturerDraftFileState.suggestedMarks = parsed.questions ? extractSuggestedSlotMarksFromQuestions(parsed.questions) : {};
       } catch (err) {
+        if (err && err.name === 'AbortError') {
+          // Scan was cancelled — do not treat as an error.
+          lecturerDraftFileState.scanning = false;
+          window.renderLecturerFileScanPreview();
+          return;
+        }
         console.warn('Lecturer file scan notice:', err);
       } finally {
-        if (lecturerDraftFileState.signature === sig) {
+        if (totalTimeout) clearTimeout(totalTimeout);
+        if (lecturerDraftFileState.signature === sig && !lecturerScanController?.signal.aborted) {
           lecturerDraftFileState.scanning = false;
           window.renderLecturerFileScanPreview();
           window.syncAIMarkingFromBuilder();
@@ -10412,6 +10518,15 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
       if (fileInput) fileInput.value = '';
       resetLecturerDraftFileState();
       window.syncAIMarkingFromBuilder();
+    };
+
+    window.cancelLecturerFileScan = function() {
+      if (!lecturerDraftFileState.scanning || !lecturerScanController) return;
+      try { lecturerScanController.abort(); } catch (e) {}
+      lecturerScanController = null;
+      lecturerDraftFileState.scanning = false;
+      window.renderLecturerFileScanPreview();
+      showToast("File scan cancelled.", "info");
     };
 
     window.resetLecturerQuestionBuilder = function() {
@@ -12342,8 +12457,8 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
             return `
             <div class="p-3.5 rounded-2xl bg-white/95 border ${ans.wrong ? 'border-rose-300 bg-rose-50/20' : (ans.acknowledged ? 'border-emerald-300 bg-emerald-50/30' : 'border-amber-200')} shadow-sm space-y-2">
               <div class="flex items-center justify-between">
-                <div class="flex items-center space-x-2.5 cursor-pointer" onclick="openFullImageModal('${ans.studentAvatar}', '${escapeHtml(ans.studentName)}')">
-                  <img src="${ans.studentAvatar}" class="w-9 h-9 rounded-full object-cover border border-cyan-300">
+                <div class="flex items-center space-x-2.5 cursor-pointer" onclick="openFullImageModal('${getStudentFreshAvatar(ans.studentId, ans.studentEmail, ans.studentAvatar)}', '${escapeHtml(ans.studentName)}')">
+                  <img src="${getStudentFreshAvatar(ans.studentId, ans.studentEmail, ans.studentAvatar)}" class="w-9 h-9 rounded-full object-cover border border-cyan-300">
                   <div>
                     <div class="text-xs font-extrabold text-cyan-950">${escapeHtml(ans.studentName)}</div>
                     <div class="text-[10px] text-cyan-700 font-semibold">ID: ${escapeHtml(ans.studentId || 'N/A')} · ${escapeHtml(ans.studentLevel || 'Level 100')}</div>
@@ -12391,7 +12506,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
                     <div class="p-4 rounded-2xl bg-white/90 border border-cyan-200 shadow-sm space-y-2">
                       <div onclick="window.toggleSubmissionCardExpand('lecturerSubmissions', '${sid}')" class="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none ${isExpanded ? 'border-b border-cyan-100 pb-2' : ''}">
                         <div class="flex items-center space-x-2 min-w-0 flex-1">
-                          <img src="${s.studentAvatar}" onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="w-8 h-8 rounded-full object-cover shrink-0 cursor-pointer" title="View Student Profile">
+                          <img src="${getStudentFreshAvatar(s.studentId, s.studentEmail, s.studentAvatar)}" onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="w-8 h-8 rounded-full object-cover shrink-0 cursor-pointer" title="View Student Profile">
                           <div class="min-w-0">
                             <h4 onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="text-xs font-bold text-cyan-950 truncate hover:underline cursor-pointer">${escapeHtml(s.studentName)}</h4>
                             <p class="text-[10px] text-cyan-700 truncate">${escapeHtml(s.studentId || '')} (${escapeHtml(s.studentLevel)}) · ${escapeHtml(aTitle)}</p>
@@ -12451,7 +12566,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
                 <div class="p-4 rounded-2xl bg-white/90 border border-cyan-200 shadow-sm space-y-2">
                   <div onclick="window.toggleSubmissionCardExpand('lecturerSubmissions', '${sid}')" class="flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none ${isExpanded ? 'border-b border-cyan-100 pb-2' : ''}">
                     <div class="flex items-center space-x-2 min-w-0 flex-1">
-                      <img src="${s.studentAvatar}" onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="w-8 h-8 rounded-full object-cover shrink-0 cursor-pointer" title="View Student Profile">
+                      <img src="${getStudentFreshAvatar(s.studentId, s.studentEmail, s.studentAvatar)}" onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="w-8 h-8 rounded-full object-cover shrink-0 cursor-pointer" title="View Student Profile">
                       <div class="min-w-0">
                         <h4 onclick="event.stopPropagation(); window.viewLecturerSubmissionDetail('${sid}')" class="text-xs font-bold text-cyan-950 truncate hover:underline cursor-pointer">${escapeHtml(s.studentName)}</h4>
                         <p class="text-[10px] text-cyan-700 truncate">${escapeHtml(s.studentId || '')} (${escapeHtml(s.studentLevel)}) · ${escapeHtml(aTitle)}</p>
@@ -13784,7 +13899,7 @@ const studentTabs = ['btnStudentTabTasks', 'btnStudentTabMarks', 'btnStudentTabP
         } else {
           showNetworkStatus();
         }
-        openFullImageModal(sub.studentAvatar, `Student Profile: ${sub.studentName} (${sub.studentId || 'N/A'}) - ${sub.studentLevel}`);
+        openFullImageModal(getStudentFreshAvatar(sub.studentId, sub.studentEmail, sub.studentAvatar), `Student Profile: ${sub.studentName} (${sub.studentId || 'N/A'}) - ${sub.studentLevel}`);
       }
     };
     
@@ -14303,7 +14418,10 @@ function renderStudentDashboard() {
 
       container.innerHTML = activeMemberships.length
         ? activeMemberships.map(c => {
-            const lecturerAvatar = c.lecturerAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=L';
+            // Always prefer the lecturer's freshest avatar from the users cache
+            // so a changed/edited profile picture shows immediately for students.
+            const lectUser = dbUsers.find(u => u && String(u.role || '').toLowerCase() === 'lecturer' && (u.email || '').toString().trim().toLowerCase() === (c.lecturerEmail || '').toString().trim().toLowerCase());
+            const lecturerAvatar = (lectUser && lectUser.avatar) || c.lecturerAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=L';
             return `
               <div class="p-4 rounded-2xl glass-card border ${courseCodesMatch(c.code, state.activeCourseCode) ? 'border-cyan-500 bg-cyan-50/50' : 'border-cyan-100'} flex items-center justify-between gap-3 shadow-sm hover:shadow transition">
                 <div class="cursor-pointer flex-grow min-w-0" onclick="window.selectStudentCourse('${escapeHtml(c.code)}')">
@@ -14588,7 +14706,9 @@ async function handleStudentAddCourseByCode(e) {
         const joinedKey = getJoinedCourseInstanceKey(state.currentUser, codeKey);
         const isJoined = joinedKey === getCourseInstanceKey(c);
         const offering = getCourseOfferingNumber(c);
-        const lecturerAvatar = c.lecturerAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=L';
+        // Always prefer the lecturer's freshest avatar from the users cache
+        const lectUser = dbUsers.find(u => u && String(u.role || '').toLowerCase() === 'lecturer' && (u.email || '').toString().trim().toLowerCase() === (c.lecturerEmail || '').toString().trim().toLowerCase());
+        const lecturerAvatar = (lectUser && lectUser.avatar) || c.lecturerAvatar || 'https://placehold.co/150x150/00bcd4/ffffff?text=L';
         return `
           <div class="p-3.5 bg-cyan-50/90 rounded-2xl border border-cyan-200 flex items-center justify-between gap-3 text-xs shadow-sm">
             <div class="flex items-center space-x-3 min-w-0">
